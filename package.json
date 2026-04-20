@@ -1,0 +1,15 @@
+{
+  "name": "cronitor",
+  "version": "1.0.0",
+  "scripts": {
+    "install:all": "npm install && cd backend && npm install && cd ../frontend && npm install",
+    "db": "docker-compose up -d mongo redis",
+    "db:stop": "docker-compose down",
+    "dev": "npm run db && concurrently --names \"BACKEND,FRONTEND\" --prefix-colors \"cyan,magenta\" \"cd backend && npm run dev\" \"cd frontend && npm run dev\"",
+    "prod": "docker-compose -f docker-compose.prod.yml up --build",
+    "prod:down": "docker-compose -f docker-compose.prod.yml down"
+  },
+  "devDependencies": {
+    "concurrently": "^9.0.0"
+  }
+}

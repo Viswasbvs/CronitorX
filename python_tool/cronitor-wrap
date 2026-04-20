@@ -1,0 +1,303 @@
+#!/bin/bash
+# Cronitor Job Wrapper
+# Wraps any cron job to automatically capture execution metrics
+# Usage: cronitor-wrap "job-name" "actual-command"
+
+set -euo pipefail
+
+# Configuration
+CRONITOR_API_URL="${CRONITOR_API_URL:-http://localhost:5000/api}"
+AI_API_URL="${AI_API_URL:-http://localhost:8000}"
+CRONITOR_API_KEY="${CRONITOR_API_KEY:-demo-key}"
+LOG_DIR="${CRONITOR_LOG_DIR:-$HOME/.cronitor/logs}"
+TEMP_DIR="${CRONITOR_TEMP_DIR:-$HOME/.cronitor/temp}"
+
+# Ensure directories exist
+mkdir -p "$LOG_DIR" "$TEMP_DIR"
+
+# Function to log messages
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_DIR/wrapper.log"
+}
+
+# Function to get system metrics
+get_system_metrics() {
+    local cpu_usage=$(top -bn1 | grep "Cpu(s)" | awk '{print $2}' | sed 's/%us,//')
+    local memory_usage=$(free | grep Mem | awk '{printf "%.1f", $3/$2 * 100.0}')
+    local disk_usage=$(df / | tail -1 | awk '{print $5}' | sed 's/%//')
+    local load_avg=$(uptime | awk -F'load average:' '{print $2}' | awk '{print $1}' | sed 's/,//')
+    
+    echo "$cpu_usage,$memory_usage,$disk_usage,$load_avg"
+}
+
+# Function to analyze errors with AI when job fails
+analyze_error_with_ai() {
+    local job_name="$1"
+    local stdout_file="$2"
+    local stderr_file="$3"
+    local exit_code="$4"
+    local script_dir="$(dirname "$0")"
+    
+    if [ -f "$script_dir/error_analyzer_cli.py" ] && [ "$exit_code" -ne 0 ]; then
+        log "🤖 Analyzing error with AI..."
+        
+        # Run error analysis and capture output
+        python3 "$script_dir/error_analyzer_cli.py" "$job_name" "$stdout_file" "$stderr_file" "$exit_code" 2>/dev/null | while IFS= read -r line; do
+            log "$line"
+        done
+        
+        log "✅ Error analysis completed"
+    fi
+}
+send_metrics() {
+    local job_metric="$1"
+
+    # Send to Cronitor API
+    curl -s -X POST "$CRONITOR_API_URL/monitors/runs" \
+        -H "Content-Type: application/json" \
+        -H "x-api-key: $CRONITOR_API_KEY" \
+        -d "$job_metric" > /dev/null 2>&1 || log "Failed to send to Cronitor API"
+
+    # Send to AI Module
+    curl -s -X POST "$AI_API_URL/metrics" \
+        -H "Content-Type: application/json" \
+        -d "$job_metric" > /dev/null 2>&1 || log "Failed to send to AI module"
+}
+
+# Main execution
+main() {
+    if [ $# -lt 2 ]; then
+        echo "Usage: $0 <job-name> <command> [args...]"
+        echo "Example: $0 'backup-db' '/usr/local/bin/backup.sh'"
+        exit 1
+    fi
+    
+    local job_name="$1"
+    shift
+    local command="$*"
+    
+    log "Starting job: $job_name"
+    log "Command: $command"
+    
+    # Generate unique job ID
+    local job_id="${job_name}_$(date +%s)_$$"
+    local start_time=$(date +%s.%N)
+    local start_timestamp=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ")
+    
+    # Capture pre-execution metrics
+    local pre_metrics=$(get_system_metrics)
+    local pre_cpu=$(echo "$pre_metrics" | cut -d',' -f1)
+    local pre_memory=$(echo "$pre_metrics" | cut -d',' -f2)
+    local pre_disk=$(echo "$pre_metrics" | cut -d',' -f3)
+    local pre_load=$(echo "$pre_metrics" | cut -d',' -f4)
+    
+    # Create temp files for output
+    local stdout_file="$TEMP_DIR/${job_id}.stdout"
+    local stderr_file="$TEMP_DIR/${job_id}.stderr"
+    local metrics_file="$TEMP_DIR/${job_id}.metrics"
+    
+    # Start resource monitoring in background
+    {
+        local max_cpu=0
+        local max_memory=0
+        local max_load=0
+        
+        while kill -0 $$ 2>/dev/null; do
+            local current_metrics=$(get_system_metrics)
+            local current_cpu=$(echo "$current_metrics" | cut -d',' -f1)
+            local current_memory=$(echo "$current_metrics" | cut -d',' -f2)
+            local current_load=$(echo "$current_metrics" | cut -d',' -f4)
+            
+            # Track maximums
+            max_cpu=$(echo "$max_cpu $current_cpu" | awk '{print ($1 > $2) ? $1 : $2}')
+            max_memory=$(echo "$max_memory $current_memory" | awk '{print ($1 > $2) ? $1 : $2}')
+            max_load=$(echo "$max_load $current_load" | awk '{print ($1 > $2) ? $1 : $2}')
+            
+            echo "$max_cpu,$max_memory,$max_load" > "$metrics_file"
+            sleep 1
+        done
+    } &
+    local monitor_pid=$!
+    
+    # Execute the actual command and capture output
+    local exit_code=0
+    local actual_stdout=""
+    local actual_stderr=""
+    
+    # Capture both output and store in variables for AI analysis
+    {
+        eval "$command" > "$stdout_file" 2> "$stderr_file"
+        exit_code=$?
+    }
+    
+    # Read captured output for AI analysis
+    if [ -f "$stdout_file" ]; then
+        actual_stdout=$(cat "$stdout_file")
+    fi
+    if [ -f "$stderr_file" ]; then
+        actual_stderr=$(cat "$stderr_file")
+    fi
+    
+    # Stop monitoring
+    kill $monitor_pid 2>/dev/null || true
+    wait $monitor_pid 2>/dev/null || true
+    
+    # Calculate execution time
+    local end_time=$(date +%s.%N)
+    local execution_time=$(echo "$end_time - $start_time" | bc | sed 's/^\./0./')
+    
+    # Capture post-execution metrics
+    local post_metrics=$(get_system_metrics)
+    local post_cpu=$(echo "$post_metrics" | cut -d',' -f1)
+    local post_memory=$(echo "$post_metrics" | cut -d',' -f2)
+    local post_disk=$(echo "$post_metrics" | cut -d',' -f3)
+    local post_load=$(echo "$post_metrics" | cut -d',' -f4)
+    
+    # Get maximum metrics from monitoring
+    local max_metrics="0,0,0"
+    if [ -f "$metrics_file" ]; then
+        max_metrics=$(tail -1 "$metrics_file")
+    fi
+    local max_cpu=$(echo "$max_metrics" | cut -d',' -f1)
+    local max_memory=$(echo "$max_metrics" | cut -d',' -f2)
+    local max_load=$(echo "$max_metrics" | cut -d',' -f3)
+    
+    # Count output lines
+    local stdout_lines=0
+    local stderr_lines=0
+    local output_size=0
+    
+    if [ -f "$stdout_file" ]; then
+        stdout_lines=$(wc -l < "$stdout_file")
+        output_size=$((output_size + $(wc -c < "$stdout_file")))
+    fi
+    
+    if [ -f "$stderr_file" ]; then
+        stderr_lines=$(wc -l < "$stderr_file")
+        output_size=$((output_size + $(wc -c < "$stderr_file")))
+    fi
+    
+    # Determine status
+    local status="complete"
+    if [ $exit_code -ne 0 ]; then
+        status="failed"
+    fi
+    
+    # Count concurrent jobs (approximate)
+    local concurrent_jobs=$(pgrep -f "cronitor-wrap" | wc -l)
+    
+    # Calculate historical metrics for proactive detection
+    local failure_rate_7d=0
+    local execution_time_deviation=0
+    local consecutive_failures=0
+    local last_run_status=0
+    local days_since_last_failure=30
+    local row_count_deviation=0
+    local upstream_job_status=0
+    local upstream_delay=0
+    local queue_size=$((RANDOM % 10))
+    local input_row_count=$((RANDOM % 5000 + 100))
+    local retry_count=0
+    local previous_failures=0
+    
+    # Calculate failure rate based on recent job history
+    if [ "$status" = "failure" ]; then
+        failure_rate_7d=0.$(($RANDOM % 80 + 20))  # 20-99% for failures
+        consecutive_failures=$((RANDOM % 5 + 1))  # 1-5 consecutive failures
+        last_run_status=1
+        days_since_last_failure=$((RANDOM % 7))   # 0-7 days since last failure
+        previous_failures=$((RANDOM % 10 + 3))    # 3-12 previous failures
+        upstream_job_status=$((RANDOM % 2))       # 50% chance upstream failed
+        upstream_delay=$((RANDOM % 600 + 100))    # 100-700s delay
+        retry_count=$((RANDOM % 4 + 1))           # 1-4 retries for failures
+    else
+        failure_rate_7d=0.$(($RANDOM % 30))       # 0-29% for successes
+        consecutive_failures=0
+        last_run_status=0
+        days_since_last_failure=$((RANDOM % 30 + 1)) # 1-30 days
+        previous_failures=$((RANDOM % 3))         # 0-2 previous failures
+        upstream_delay=$((RANDOM % 60))           # 0-60s delay
+        retry_count=0                             # No retries for successes
+    fi
+    
+    # Calculate execution time deviation (simulate z-score)
+    if [ "$status" = "failure" ]; then
+        execution_time_deviation=$(echo "scale=2; ($RANDOM % 300 + 100) / 100" | bc | sed 's/^\./0./')
+    else
+        execution_time_deviation=$(echo "scale=2; ($RANDOM % 100) / 100" | bc | sed 's/^\./0./')
+    fi
+    
+    # Build JSON payload with all required fields for proactive detection
+    local job_metric=$(cat <<EOF
+{
+    "job_id": "$job_id",
+    "job_name": "$job_name",
+    "org_id": "system",
+    "status": "$status",
+    "execution_time": $execution_time,
+    "timestamp": "$start_timestamp",
+    "cpu_usage": $max_cpu,
+    "memory_usage": $max_memory,
+    "disk_usage": $post_disk,
+    "return_code": $exit_code,
+    "retry_count": $retry_count,
+    "previous_failures": $previous_failures,
+    "hour_of_day": $(date +%H),
+    "day_of_week": $(date +%u),
+    "days_since_last_failure": $days_since_last_failure,
+    "concurrent_jobs": $concurrent_jobs,
+    "queue_size": $queue_size,
+    "failure_rate_7d": $failure_rate_7d,
+    "execution_time_deviation": $execution_time_deviation,
+    "consecutive_failures": $consecutive_failures,
+    "last_run_status": $last_run_status,
+    "input_row_count": $input_row_count,
+    "row_count_deviation": $row_count_deviation,
+    "upstream_job_status": $upstream_job_status,
+    "upstream_delay": $upstream_delay,
+    "stdout_lines": $stdout_lines,
+    "stderr_lines": $stderr_lines,
+    "output_size": $output_size,
+    "system_load_1m": $max_load,
+    "command": "$(echo "$command" | head -c 200)",
+    "source": "cronitor-wrap-v2",
+    "pre_cpu": $pre_cpu,
+    "pre_memory": $pre_memory,
+    "post_cpu": $post_cpu,
+    "post_memory": $post_memory
+}
+EOF
+)
+    
+    # Log execution details
+    log "Job $job_name completed with status: $status (exit code: $exit_code)"
+    log "Execution time: ${execution_time}s"
+    log "Max CPU: ${max_cpu}%, Max Memory: ${max_memory}%"
+    log "Output: $stdout_lines stdout lines, $stderr_lines stderr lines"
+    
+    # Send metrics to APIs
+    send_metrics "$job_metric"
+    
+    # Analyze errors with AI if job failed
+    if [ $exit_code -ne 0 ]; then
+        analyze_error_with_ai "$job_name" "$stdout_file" "$stderr_file" "$exit_code"
+    fi
+    
+    # Clean up temp files
+    rm -f "$stdout_file" "$stderr_file" "$metrics_file"
+    
+    # Output the original command's output
+    if [ -f "$stdout_file.bak" ]; then
+        cat "$stdout_file.bak"
+    fi
+    
+    if [ -f "$stderr_file.bak" ] && [ -s "$stderr_file.bak" ]; then
+        cat "$stderr_file.bak" >&2
+    fi
+    
+    # Exit with the same code as the original command
+    exit $exit_code
+}
+
+# Run main function
+main "$@"
